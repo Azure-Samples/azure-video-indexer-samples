@@ -25,11 +25,12 @@ This guide provides step-by-step instructions for creating an Azure Kubernetes S
     - [GPU Summarization Node Pool (Optional)](#gpu-summarization-node-pool-optional)
     - [CPU Summarization Node Pool (Optional - Alternative to GPU)](#cpu-summarization-node-pool-optional---alternative-to-gpu)
   - [Step 5: Install NVIDIA GPU Operator ⏱️ ~3-5 min](#step-5-install-nvidia-gpu-operator-️-3-5-min)
-  - [Step 6: Configure Ingress Controller](#step-6-configure-ingress-controller)
+  - [Step 6: Configure the Gateway](#step-6-configure-the-gateway)
     - [Create Public IP](#create-public-ip)
-    - [Enable App Routing](#enable-app-routing)
-    - [Create Nginx Ingress Controller](#create-nginx-ingress-controller)
-    - [Verify Ingress Controller](#verify-ingress-controller)
+    - [Enable the Gateway API and the Istio Add-on](#enable-the-gateway-api-and-the-istio-add-on)
+    - [Add the TLS Certificate](#add-the-tls-certificate)
+    - [Create the Gateway](#create-the-gateway)
+    - [Verify the Gateway](#verify-the-gateway)
   - [Step 7: Connect to Azure Arc ⏱️ ~3-5 min](#step-7-connect-to-azure-arc-️-3-5-min)
   - [Step 8: Install Cert Manager](#step-8-install-cert-manager)
   - [Step 9: Deploy Video Indexer Arc Extension ⏱️ ~5-15 min](#step-9-deploy-video-indexer-arc-extension-️-5-15-min)
@@ -50,7 +51,8 @@ This guide provides step-by-step instructions for creating an Azure Kubernetes S
   - [Troubleshooting](#troubleshooting)
     - [Extension Not Installing](#extension-not-installing)
     - [GPU Nodes Not Scaling](#gpu-nodes-not-scaling)
-    - [Ingress Not Getting IP](#ingress-not-getting-ip)
+    - [Gateway Not Getting IP](#gateway-not-getting-ip)
+    - [API Returns 404 or 503](#api-returns-404-or-503)
     - [Arc Connection Issues](#arc-connection-issues)
   - [Clean Up](#clean-up)
 
@@ -565,7 +567,7 @@ REVISION: 1
 
 ---
 
-## Step 6: Configure Ingress Controller
+## Step 6: Configure the Gateway
 
 ### Create Public IP
 
@@ -593,79 +595,166 @@ Public IP: 20.121.45.123
 FQDN: mycompany-vi-arc456.eastus.cloudapp.azure.com
 ```
 
-### Enable App Routing
+### Enable the Gateway API and the Istio Add-on
+
+Video Indexer is exposed through a [Kubernetes Gateway](https://learn.microsoft.com/azure/aks/istio-gateway-api) served by the AKS Istio service mesh add-on.
+
+> **Note**: The NGINX Ingress controller is retired. If your cluster uses the application routing add-on for Video Indexer, disable it and delete its `app-routing-system` namespace first; it can't run alongside the Istio add-on.
+
+```bash
+az aks update -g $RG -n $AKS --enable-gateway-api
+az aks mesh enable -g $RG -n $AKS
+
+kubectl create namespace video-indexer --context ${KUBECTL_CONTEXT}
+```
+
+### Add the TLS Certificate
 
 **Option A: Without SSL (HTTP only)**
 
-```bash
-az aks approuting enable -g $RG -n $AKS
-```
-
-**Option B: With SSL from Azure Key Vault**
-
-```bash
-# Set your Key Vault name
-export KEY_VAULT_NAME="<YOUR_KEYVAULT_NAME>"
-
-# Get Key Vault ID
-KEYVAULT_ID=$(az keyvault show --name $KEY_VAULT_NAME --query "id" --output tsv)
-
-# Enable app routing with Key Vault
-az aks approuting enable -g $RG -n $AKS --enable-kv --attach-kv $KEYVAULT_ID
-```
-
-### Create Nginx Ingress Controller
-
-**Option A: Without SSL**
-
-```bash
-cat <<EOF | kubectl apply -f - --context ${KUBECTL_CONTEXT}
-apiVersion: approuting.kubernetes.azure.com/v1alpha1
-kind: NginxIngressController
-metadata:
-  name: nginx
-spec:
-  ingressClassName: nginx
-  controllerNamePrefix: nginx
-  loadBalancerAnnotations: 
-    service.beta.kubernetes.io/azure-pip-name: ${RESOURCES_PREFIX}-inbound-ip
-    service.beta.kubernetes.io/azure-load-balancer-resource-group: ${NODEPOOL_RG}
-EOF
-```
+Skip to [Create the Gateway](#create-the-gateway).
 
 **Option B: With SSL Certificate from Key Vault**
+
+Sync the certificate into the `vi-gateway-certificate` TLS secret with the identity of the Key Vault secrets provider add-on:
 
 ```bash
 # Set your certificate URI
 export SSL_CERT_URI="https://<YOUR_KEYVAULT>.vault.azure.net/certificates/<CERT_NAME>"
+KEY_VAULT_NAME=$(echo $SSL_CERT_URI | sed -n 's|https://\([^.]*\)\.vault\.azure\.net.*|\1|p')
+CERT_NAME=$(echo $SSL_CERT_URI | sed -n 's|.*/certificates/\([^/]*\).*|\1|p')
+CSI_CLIENT_ID=$(az aks show -g $RG -n $AKS --query "addonProfiles.azureKeyvaultSecretsProvider.identity.clientId" -o tsv)
+CSI_OBJECT_ID=$(az aks show -g $RG -n $AKS --query "addonProfiles.azureKeyvaultSecretsProvider.identity.objectId" -o tsv)
+
+# Allow the add-on to read the certificate (Key Vault with Azure RBAC)
+az role assignment create --assignee-object-id $CSI_OBJECT_ID --assignee-principal-type ServicePrincipal \
+    --role "Key Vault Secrets User" \
+    --scope "$(az keyvault show --name $KEY_VAULT_NAME --query id -o tsv)/secrets/${CERT_NAME}"
+# Key Vault with access policies instead:
+# az keyvault set-policy --name $KEY_VAULT_NAME --object-id $CSI_OBJECT_ID --secret-permissions get
 
 cat <<EOF | kubectl apply -f - --context ${KUBECTL_CONTEXT}
-apiVersion: approuting.kubernetes.azure.com/v1alpha1
-kind: NginxIngressController
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
 metadata:
-  name: nginx
+  name: vi-gateway-certificate
+  namespace: video-indexer
 spec:
-  ingressClassName: nginx
-  controllerNamePrefix: nginx
-  loadBalancerAnnotations: 
-    service.beta.kubernetes.io/azure-pip-name: ${RESOURCES_PREFIX}-inbound-ip
-    service.beta.kubernetes.io/azure-load-balancer-resource-group: ${NODEPOOL_RG}
-  defaultSSLCertificate:
-    keyVaultURI: "${SSL_CERT_URI}"
+  provider: azure
+  parameters:
+    useVMManagedIdentity: "true"
+    userAssignedIdentityID: "${CSI_CLIENT_ID}"
+    keyvaultName: ${KEY_VAULT_NAME}
+    tenantId: "$(az account show --query tenantId -o tsv)"
+    objects: |
+      array:
+        - |
+          objectName: ${CERT_NAME}
+          objectType: secret
+  secretObjects:
+    - secretName: vi-gateway-certificate
+      type: kubernetes.io/tls
+      data:
+        - objectName: ${CERT_NAME}
+          key: tls.key
+        - objectName: ${CERT_NAME}
+          key: tls.crt
+---
+# The CSI driver only syncs the TLS secret while a pod mounts the volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vi-gateway-certificate
+  namespace: video-indexer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vi-gateway-certificate
+  template:
+    metadata:
+      labels:
+        app: vi-gateway-certificate
+    spec:
+      containers:
+        - name: pause
+          image: mcr.microsoft.com/oss/kubernetes/pause:3.10
+          volumeMounts:
+            - name: certificate
+              mountPath: /mnt/secrets-store
+              readOnly: true
+      volumes:
+        - name: certificate
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: vi-gateway-certificate
 EOF
 ```
 
-### Verify Ingress Controller
+### Create the Gateway
+
+The Gateway uses the static public IP. The Video Indexer route attaches to it when the extension is installed with `gateway.enabled=true`. The `DestinationRule` makes the Gateway connect to Video Indexer over HTTPS and verify its certificate with the CA in the extension's `vi-tls-secret`.
 
 ```bash
-# Wait for nginx to get external IP
-kubectl get svc nginx -n app-routing-system --context ${KUBECTL_CONTEXT} -w
+# Option A (HTTP only)
+LISTENER_PORT=80; LISTENER_PROTOCOL=HTTP; LISTENER_TLS=""
+# Option B (SSL)
+# LISTENER_PORT=443; LISTENER_PROTOCOL=HTTPS; LISTENER_TLS=$'      tls:\n        certificateRefs:\n          - name: vi-gateway-certificate'
+
+cat <<EOF | kubectl apply -f - --context ${KUBECTL_CONTEXT}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: vi-gateway
+  namespace: video-indexer
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    annotations:
+      service.beta.kubernetes.io/azure-pip-name: ${RESOURCES_PREFIX}-inbound-ip
+      service.beta.kubernetes.io/azure-load-balancer-resource-group: ${NODEPOOL_RG}
+      service.beta.kubernetes.io/port_${LISTENER_PORT}_health-probe_protocol: tcp
+      service.beta.kubernetes.io/port_15021_no_lb_rule: "true"
+  listeners:
+    - name: web
+      port: ${LISTENER_PORT}
+      protocol: ${LISTENER_PROTOCOL}
+${LISTENER_TLS}
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: vi-gateway-backend
+  namespace: video-indexer
+spec:
+  host: "*.video-indexer.svc.cluster.local"
+  exportTo: ["."]
+  trafficPolicy:
+    tls:
+      mode: SIMPLE
+      credentialName: vi-tls-secret
+      subjectAltNames: ["*.video-indexer.svc.cluster.local"]
+EOF
+```
+
+> **Caution**: Video Indexer API calls carry access tokens in the URL query string. If you enable Istio access logs, exclude query strings from the log format.
+
+### Verify the Gateway
+
+```bash
+kubectl wait --for=condition=Programmed gateway/vi-gateway -n video-indexer --context ${KUBECTL_CONTEXT} --timeout=10m
+kubectl get gateway vi-gateway -n video-indexer --context ${KUBECTL_CONTEXT}
 ```
 
 **Example Output:**
 ```
-NAME    TYPE           CLUSTER-IP     EXTERNAL-IP     PORT(S)                      AGE
-nginx   LoadBalancer   10.0.123.45    20.121.45.123   80:31234/TCP,443:31235/TCP   2m
+NAME         CLASS   ADDRESS         PROGRAMMED   AGE
+vi-gateway   istio   20.121.45.123   True         2m
 ```
 
 ---
@@ -743,6 +832,7 @@ az k8s-extension create \
     --config "videoIndexer.accountId=${VI_ACCOUNT_ID}" \
     --config "videoIndexer.accountResourceId=${VI_ACCOUNT_RESOURCE_ID}" \
     --config "videoIndexer.endpointUri=${VI_ENDPOINT_URI}" \
+    --config "gateway.enabled=true" \
     --config "videoIndexer.mediaUploadsEnabled=${VI_MEDIA_UPLOADS_ENABLED}" \
     --config "videoIndexer.liveVideoStreamEnabled=${VI_LIVE_VIDEO_ENABLED}" \
     --config "ViAi.LiveSummarization.enabled=${VI_LIVE_SUMMARIZATION_ENABLED}" \
@@ -772,6 +862,7 @@ az k8s-extension create \
     --config "videoIndexer.accountId=${VI_ACCOUNT_ID}" \
     --config "videoIndexer.accountResourceId=${VI_ACCOUNT_RESOURCE_ID}" \
     --config "videoIndexer.endpointUri=${VI_ENDPOINT_URI}" \
+    --config "gateway.enabled=true" \
     --config "videoIndexer.mediaUploadsEnabled=${VI_MEDIA_UPLOADS_ENABLED}" \
     --config "videoIndexer.liveVideoStreamEnabled=${VI_LIVE_VIDEO_ENABLED}" \
     --config "ViAi.LiveSummarization.enabled=true" \
@@ -830,6 +921,7 @@ az k8s-extension update \
     --config "videoIndexer.accountId=${VI_ACCOUNT_ID}" \
     --config "videoIndexer.accountResourceId=${VI_ACCOUNT_RESOURCE_ID}" \
     --config "videoIndexer.endpointUri=${VI_ENDPOINT_URI}" \
+    --config "gateway.enabled=true" \
     --config "videoIndexer.mediaUploadsEnabled=${VI_MEDIA_UPLOADS_ENABLED}" \
     --config "videoIndexer.liveVideoStreamEnabled=${VI_LIVE_VIDEO_ENABLED}" \
     --config "ViAi.LiveSummarization.enabled=${VI_LIVE_SUMMARIZATION_ENABLED}" \
@@ -859,6 +951,8 @@ az k8s-extension delete \
 | `videoIndexer.accountId` | Video Indexer account GUID | Yes | - |
 | `videoIndexer.accountResourceId` | Full ARM resource ID | Yes | - |
 | `videoIndexer.endpointUri` | Public endpoint URI | Yes | - |
+| `gateway.enabled` | Serve the API through the `vi-gateway` Gateway instead of an NGINX Ingress. Requires version `<TBD_VERSION>` or later | No | false |
+| `gateway.name` | Name of the Gateway in the extension namespace | No | vi-gateway |
 | `videoIndexer.mediaUploadsEnabled` | Enable media uploads | No | true |
 | `videoIndexer.liveVideoStreamEnabled` | Enable live video | No | false |
 | `ViAi.LiveSummarization.enabled` | Enable live summarization | No | false |
@@ -890,14 +984,14 @@ You have two options for DNS:
 > **Note**: SSL certificate setup requires you to have a certificate in Azure Key Vault. The process of obtaining and registering a certificate varies by organization and certificate authority.
 
 **Option 1: No SSL (HTTP only)**
-- Use the nginx ingress controller configuration without `defaultSSLCertificate`
+- Use the Gateway HTTP listener (Option A in [Step 6](#step-6-configure-the-gateway))
 - Suitable for development/testing environments
 
 **Option 2: SSL with Azure Key Vault**
 1. Obtain an SSL certificate for your domain
 2. Import the certificate into Azure Key Vault
-3. Use the Key Vault URI in the nginx ingress controller configuration
-4. Ensure the AKS managed identity has access to the Key Vault
+3. Sync it into the Gateway's TLS secret (Option B in [Step 6](#step-6-configure-the-gateway))
+4. Ensure the Key Vault secrets provider add-on identity has access to the Key Vault
 
 ---
 
@@ -912,8 +1006,8 @@ kubectl get nodes --context ${KUBECTL_CONTEXT}
 # Check GPU operator
 kubectl get pods -n gpu-operator --context ${KUBECTL_CONTEXT}
 
-# Check ingress controller
-kubectl get svc nginx -n app-routing-system --context ${KUBECTL_CONTEXT}
+# Check the Gateway
+kubectl get gateway vi-gateway -n video-indexer --context ${KUBECTL_CONTEXT}
 
 # Check Arc connection
 az connectedk8s show --name ${CONNECTED_CLUSTER} --resource-group $RG \
@@ -927,7 +1021,7 @@ az connectedk8s show --name ${CONNECTED_CLUSTER} --resource-group $RG \
 | Resource Group | `${RESOURCES_PREFIX}-rg` | Contains all resources |
 | AKS Cluster | `${RESOURCES_PREFIX}-aks` | Kubernetes cluster |
 | Node Pool RG | `${RESOURCES_PREFIX}-aks-agentpool-rg` | Node pool resources |
-| Public IP | `${RESOURCES_PREFIX}-inbound-ip` | Ingress IP |
+| Public IP | `${RESOURCES_PREFIX}-inbound-ip` | Gateway IP |
 | Arc Connected Cluster | `${RESOURCES_PREFIX}-connected-aks` | Arc connection |
 
 ### Node Pool Summary
@@ -991,15 +1085,20 @@ kubectl get pods -n gpu-operator --context ${KUBECTL_CONTEXT}
 az aks nodepool show -g $RG --cluster-name $AKS -n gpudeepstrm --query "powerState.code"
 ```
 
-### Ingress Not Getting IP
+### Gateway Not Getting IP
 
 ```bash
-# Check nginx controller status
-kubectl describe NginxIngressController nginx -n app-routing-system --context ${KUBECTL_CONTEXT}
+# Check the Gateway conditions
+kubectl describe gateway vi-gateway -n video-indexer --context ${KUBECTL_CONTEXT}
 
-# Check service status
-kubectl describe svc nginx -n app-routing-system --context ${KUBECTL_CONTEXT}
+# Check the Gateway service
+kubectl describe svc vi-gateway-istio -n video-indexer --context ${KUBECTL_CONTEXT}
 ```
+
+### API Returns 404 or 503
+
+- **404 or no response**: check that the extension has `gateway.enabled=true` and that its route is accepted: `kubectl get httproute -n video-indexer --context ${KUBECTL_CONTEXT}`.
+- **503**: the Gateway can't verify the Video Indexer certificate. Check that the `vi-gateway-backend` DestinationRule exists in the `video-indexer` namespace.
 
 ### Arc Connection Issues
 

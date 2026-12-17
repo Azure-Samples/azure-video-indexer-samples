@@ -94,6 +94,7 @@ extensionName="video-indexer"
 namespace="video-indexer"
 
 # REQUIRED: Extension version - Get the latest version number
+# Gateway mode (gateway.enabled=true) requires version <TBD_VERSION> or later.
 viExtensionVersion="<YOUR_EXTENSION_VERSION>"  # e.g., "1.2.53"
 
 # Release train configuration
@@ -455,14 +456,15 @@ if [[ $install_aks_cluster == "true" ]]; then
     echo "NVIDIA GPU Operator installed."
 
     #=============================================#
-    #============== Add Ingress Controller =======#
+    #============== Add Gateway ==================#
     #=============================================#
-    echo "Setting up ingress controller..."
+    # VI is exposed through a Kubernetes Gateway served by the AKS Istio service mesh add-on.
+    echo "Setting up the Gateway..."
     
     # Create Public IP
     publicIpExists=$(az network public-ip show -g $nodePoolRg -n ${resourcesPrefix}-inbound-ip --query "name" -o tsv 2>/dev/null || true)
     if [[ -z $publicIpExists ]]; then
-        echo "Creating Public IP for Ingress Controller"
+        echo "Creating Public IP for the Gateway"
         az network public-ip create -g $nodePoolRg -n ${resourcesPrefix}-inbound-ip \
             --sku Standard --allocation-method static --output table
     else
@@ -484,66 +486,157 @@ if [[ $install_aks_cluster == "true" ]]; then
     
     echo "DNS FQDN: ${EXPECTED_FQDN}"
     
-    # Enable app routing on AKS
+    # The Istio add-on can't run alongside the application routing (NGINX) add-on.
     approutingEnabled=$(az aks show -g $rg -n $aks --query "ingressProfile.webAppRouting.enabled" -o tsv 2>/dev/null || true)
-    if [[ "$approutingEnabled" != "true" ]]; then
-        echo "Enabling app routing on AKS cluster..."
-        if [[ "$enableSsl" == "true" ]]; then
-            # Get Key Vault ID from the URI
-            kvName=$(echo $sslKeyVaultCertificateUri | sed -n 's|https://\([^.]*\)\.vault\.azure\.net.*|\1|p')
-            KEYVAULTID=$(az keyvault show --name $kvName --query "id" --output tsv)
-            az aks approuting enable -g $rg -n $aks --enable-kv --attach-kv $KEYVAULTID
-        else
-            az aks approuting enable -g $rg -n $aks
-        fi
+    if [[ "$approutingEnabled" == "true" ]]; then
+        echo "ERROR: Application routing is enabled on ${aks}. Disable it and remove its NGINX controller before setting up the Gateway:"
+        echo "  az aks approuting disable -g $rg -n $aks"
+        echo "  kubectl delete namespace app-routing-system --context ${kubectlContext}"
+        exit 1
     fi
-    
-    # Create nginx ingress controller configuration
-    echo "Creating nginx ingress controller configuration..."
-    
+
+    # Enable the managed Gateway API and the Istio service mesh add-on
+    gatewayApi=$(az aks show -g $rg -n $aks --query "ingressProfile.gatewayApi.installation" -o tsv 2>/dev/null || true)
+    if [[ "$gatewayApi" != "Standard" ]]; then
+        echo "Enabling the managed Gateway API..."
+        az aks update -g $rg -n $aks --enable-gateway-api
+    fi
+    meshMode=$(az aks show -g $rg -n $aks --query "serviceMeshProfile.mode" -o tsv 2>/dev/null || true)
+    if [[ "$meshMode" != "Istio" ]]; then
+        echo "Enabling the Istio service mesh add-on..."
+        az aks mesh enable -g $rg -n $aks
+    fi
+
+    kubectl create namespace ${namespace} --context ${kubectlContext} --dry-run=client -o yaml | kubectl apply -f - --context ${kubectlContext}
+
     if [[ "$enableSsl" == "true" ]]; then
-        # With SSL certificate from Key Vault
+        # Sync the Key Vault certificate into the vi-gateway-certificate TLS Secret
+        # with the identity of the Key Vault secrets provider add-on.
+        kvName=$(echo $sslKeyVaultCertificateUri | sed -n 's|https://\([^.]*\)\.vault\.azure\.net.*|\1|p')
+        certName=$(echo $sslKeyVaultCertificateUri | sed -n 's|.*/certificates/\([^/]*\).*|\1|p')
+        kvId=$(az keyvault show --name $kvName --query "id" -o tsv)
+        csiClientId=$(az aks show -g $rg -n $aks --query "addonProfiles.azureKeyvaultSecretsProvider.identity.clientId" -o tsv)
+        csiObjectId=$(az aks show -g $rg -n $aks --query "addonProfiles.azureKeyvaultSecretsProvider.identity.objectId" -o tsv)
+        if [[ "$(az keyvault show --name $kvName --query "properties.enableRbacAuthorization" -o tsv)" == "true" ]]; then
+            az role assignment create --assignee-object-id $csiObjectId --assignee-principal-type ServicePrincipal \
+                --role "Key Vault Secrets User" --scope "${kvId}/secrets/${certName}" --output none
+        else
+            az keyvault set-policy --name $kvName --object-id $csiObjectId --secret-permissions get --output none
+        fi
+
         cat <<EOF | kubectl apply -f - --context ${kubectlContext}
-apiVersion: approuting.kubernetes.azure.com/v1alpha1
-kind: NginxIngressController
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
 metadata:
-  name: nginx
+  name: vi-gateway-certificate
+  namespace: ${namespace}
 spec:
-  ingressClassName: nginx
-  controllerNamePrefix: nginx
-  loadBalancerAnnotations: 
-    service.beta.kubernetes.io/azure-pip-name: ${resourcesPrefix}-inbound-ip
-    service.beta.kubernetes.io/azure-load-balancer-resource-group: ${nodePoolRg}
-  defaultSSLCertificate:
-    keyVaultURI: "${sslKeyVaultCertificateUri}"
+  provider: azure
+  parameters:
+    useVMManagedIdentity: "true"
+    userAssignedIdentityID: "${csiClientId}"
+    keyvaultName: ${kvName}
+    tenantId: "$(az account show --query tenantId -o tsv)"
+    objects: |
+      array:
+        - |
+          objectName: ${certName}
+          objectType: secret
+  secretObjects:
+    - secretName: vi-gateway-certificate
+      type: kubernetes.io/tls
+      data:
+        - objectName: ${certName}
+          key: tls.key
+        - objectName: ${certName}
+          key: tls.crt
+---
+# The CSI driver only syncs the TLS Secret while a pod mounts the volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vi-gateway-certificate
+  namespace: ${namespace}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vi-gateway-certificate
+  template:
+    metadata:
+      labels:
+        app: vi-gateway-certificate
+    spec:
+      containers:
+        - name: pause
+          image: mcr.microsoft.com/oss/kubernetes/pause:3.10
+          volumeMounts:
+            - name: certificate
+              mountPath: /mnt/secrets-store
+              readOnly: true
+      volumes:
+        - name: certificate
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: vi-gateway-certificate
 EOF
+        listenerPort=443
+        listenerProtocol=HTTPS
+        listenerTls=$'      tls:\n        certificateRefs:\n          - name: vi-gateway-certificate'
     else
         # Without SSL (HTTP only)
-        cat <<EOF | kubectl apply -f - --context ${kubectlContext}
-apiVersion: approuting.kubernetes.azure.com/v1alpha1
-kind: NginxIngressController
-metadata:
-  name: nginx
-spec:
-  ingressClassName: nginx
-  controllerNamePrefix: nginx
-  loadBalancerAnnotations: 
-    service.beta.kubernetes.io/azure-pip-name: ${resourcesPrefix}-inbound-ip
-    service.beta.kubernetes.io/azure-load-balancer-resource-group: ${nodePoolRg}
-EOF
+        listenerPort=80
+        listenerProtocol=HTTP
+        listenerTls=""
     fi
-    
-    # Wait for nginx to get external IP
-    echo "Waiting for nginx ingress to get external IP..."
-    for i in {1..30}; do
-        NGINX_IP=$(kubectl get svc nginx -n app-routing-system --context ${kubectlContext} -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
-        if [[ "$NGINX_IP" == "$PUBLIC_IP" ]]; then
-            echo "Nginx ingress controller configured with IP: ${NGINX_IP}"
-            break
-        fi
-        echo "  Waiting for external IP... (attempt ${i}/30)"
-        sleep 10
-    done
+
+    # The Gateway uses the static public IP. VI's route attaches to it when the extension
+    # is installed with gateway.enabled=true, and the DestinationRule makes the Gateway
+    # connect to VI over HTTPS and verify VI's certificate with the CA in vi-tls-secret.
+    cat <<EOF | kubectl apply -f - --context ${kubectlContext}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: vi-gateway
+  namespace: ${namespace}
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    annotations:
+      service.beta.kubernetes.io/azure-pip-name: ${resourcesPrefix}-inbound-ip
+      service.beta.kubernetes.io/azure-load-balancer-resource-group: ${nodePoolRg}
+      service.beta.kubernetes.io/port_${listenerPort}_health-probe_protocol: tcp
+      service.beta.kubernetes.io/port_15021_no_lb_rule: "true"
+  listeners:
+    - name: web
+      port: ${listenerPort}
+      protocol: ${listenerProtocol}
+${listenerTls}
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: vi-gateway-backend
+  namespace: ${namespace}
+spec:
+  host: "*.${namespace}.svc.cluster.local"
+  exportTo: ["."]
+  trafficPolicy:
+    tls:
+      mode: SIMPLE
+      credentialName: vi-tls-secret
+      subjectAltNames: ["*.${namespace}.svc.cluster.local"]
+EOF
+
+    echo "Waiting for the Gateway to get its external IP..."
+    kubectl wait --for=condition=Programmed gateway/vi-gateway -n ${namespace} --context ${kubectlContext} --timeout=10m
+    GATEWAY_IP=$(kubectl get gateway vi-gateway -n ${namespace} --context ${kubectlContext} -o jsonpath='{.status.addresses[0].value}')
+    echo "Gateway configured with IP: ${GATEWAY_IP}"
 
     #=============================================#
     #======== Create Arc Connected Cluster =======#
@@ -646,6 +739,7 @@ EOF
             --config ViAi.deepstream.nodeSelector.workload=deepstream \
             --config storage.storageClass=azurefile-csi-premium \
             --config storage.accessMode=ReadWriteMany \
+            --config gateway.enabled=true \
             --yes"
         
         # Add summarization node selector if GPU summarization is enabled
@@ -680,7 +774,8 @@ EOF
             --config ViAi.gpu.tolerations.key=${viGpuTolerationsKey} \
             --config ViAi.deepstream.nodeSelector.workload=deepstream \
             --config storage.storageClass=azurefile-csi-premium \
-            --config storage.accessMode=ReadWriteMany"
+            --config storage.accessMode=ReadWriteMany \
+            --config gateway.enabled=true"
         
         # Add summarization node selector if GPU summarization is enabled
         if [[ "$enableSummarizationGpu" == "true" ]] || [[ "$enableSummarizationCpu" == "true" ]]; then
@@ -752,6 +847,7 @@ if [[ "$enableSummarizationCpu" == "true" ]]; then
     echo "  - workloadf32: CPU for summarization (autoscale 0-5, ${summarizationWorkerVmSize})"
 fi
 echo ""
+echo "Gateway: vi-gateway (namespace ${namespace})"
 echo "SSL Configuration: ${enableSsl}"
 if [[ "$enableSsl" == "true" ]]; then
     echo "  Certificate URI: ${sslKeyVaultCertificateUri}"

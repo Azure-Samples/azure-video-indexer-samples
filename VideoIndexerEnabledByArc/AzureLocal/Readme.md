@@ -49,25 +49,80 @@ The `unbacked-sc` storage class should have been created
 ### Cluster Networking
 1. Make sure that the networking extension (metallb) is installed
 2. Make sure that a load balancer is configured 
-### Setup Ingress Controller
-Install the [Nginx Ingress Controller](https://kubernetes.github.io/ingress-nginx/). 
-The example below will install Nginx Ingress Controller in [Load Balancer mode](https://kubernetes.github.io/ingress-nginx/deploy/#azure), and will use NodePort to expose the Ingress Controller.
+### Setup a Gateway
+Expose Video Indexer through a [Kubernetes Gateway](https://gateway-api.sigs.k8s.io/).
+> **Note:** The NGINX Ingress controller is retired. The extension still creates an NGINX Ingress by default for backward compatibility; installing it with `gateway.enabled=true` (version `<TBD_VERSION>` or later) attaches its route to a Gateway named `vi-gateway` in the extension namespace instead.
+
+The example below installs the Gateway API and [Istio](https://istio.io/latest/docs/tasks/traffic-management/ingress/gateway-api/) as the Gateway controller. Any Gateway API controller that can connect to an HTTPS backend with a custom CA works.
+1. Install the Gateway API and Istio:
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.12.2/deploy/static/provider/cloud/deploy.yaml
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.0/standard-install.yaml
+helm repo add istio https://blob.istio.io/istio-release/charts
+helm repo update
+helm install istio-base istio/base -n istio-system --create-namespace --version 1.31.5 --wait
+helm install istiod istio/istiod -n istio-system --version 1.31.5 --wait
 ```
-- Check the ExternalIP assigned to the service (***172.22.86.120***) in the example below)
+2. Create the Gateway and the backend TLS rule. The `DestinationRule` makes the Gateway connect to Video Indexer over HTTPS and verify its certificate with the CA in the extension's `vi-tls-secret`.
 ```bash
-kubectl get svc -n ingress-nginx
+kubectl create namespace video-indexer
+cat <<EOF | kubectl apply -f -
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: vi-gateway
+  namespace: video-indexer
+spec:
+  gatewayClassName: istio
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        certificateRefs:
+          - name: vi-gateway-certificate
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: vi-gateway-backend
+  namespace: video-indexer
+spec:
+  host: "*.video-indexer.svc.cluster.local"
+  exportTo: ["."]
+  trafficPolicy:
+    tls:
+      mode: SIMPLE
+      credentialName: vi-tls-secret
+      subjectAltNames: ["*.video-indexer.svc.cluster.local"]
+EOF
 ```
-| NAME                                 | TYPE        | CLUSTER-IP       | EXTERNAL-IP | PORT(S)                      | AGE |
-|--------------------------------------|-------------|------------------|-------------|------------------------------|-----|
-| ingress-nginx-controller             | LoadBalancer    | 10.105.115.144   | 172.22.86.120      | 80:31538/TCP,443:***30617***/TCP   | 10s |
-| ingress-nginx-controller-admission   | ClusterIP   | 10.103.106.160   | <none>      | 443/TCP                      | 9s  |
+3. Check the ExternalIP assigned to the Gateway service (***172.22.86.120*** in the example below)
+```bash
+kubectl get svc vi-gateway-istio -n video-indexer
+```
+| NAME             | TYPE         | CLUSTER-IP     | EXTERNAL-IP   | PORT(S)                         | AGE |
+|------------------|--------------|----------------|---------------|---------------------------------|-----|
+| vi-gateway-istio | LoadBalancer | 10.105.115.144 | 172.22.86.120 | 15021:31538/TCP,443:30617/TCP   | 1m  |
+
+4. Create the Gateway's TLS certificate. This example uses a self-signed certificate for the external IP; use your own certificate for production.
+```bash
+export GATEWAY_IP="172.22.86.120"
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=${GATEWAY_IP}" -addext "subjectAltName=IP:${GATEWAY_IP}" \
+  -keyout gateway.key -out gateway.crt
+kubectl create secret tls vi-gateway-certificate -n video-indexer --cert gateway.crt --key gateway.key
+kubectl wait --for=condition=Programmed gateway/vi-gateway -n video-indexer --timeout=5m
+```
 
 > Note the endpoint URI will be in the format https://<EXTERNAL-IP> (e.g. https://172.22.86.120)
+
+> **Caution:** Video Indexer API calls carry access tokens in the URL query string. If you enable Istio access logs, exclude query strings from the log format.
+
 ## Video Indexer Setup
 ### Create a Video Indexer account
 ### Install the Video Indexer Enabled By Arc Extension
 Follow the steps in the [Docs](https://learn.microsoft.com/en-us/azure/azure-video-indexer/arc/azure-video-indexer-enabled-by-arc-quickstart). 
 Deployment can be done from the portal or CLI
-> During the installation use the `unbacked-sc` storage class and the endpoint from the previous section 
+> During the installation use the `unbacked-sc` storage class and the endpoint from the previous section, and set `gateway.enabled=true` 

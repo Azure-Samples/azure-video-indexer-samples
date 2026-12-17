@@ -49,8 +49,10 @@ Here are the common methods for exposing the service:
 Use the IP address of the node and a NodePort. This approach exposes the service on a specific port on all nodes in the cluster. External traffic can access the service by using the node's IP address and the assigned NodePort.
 - LoadBalancer:
 In environments that support external load balancers (such as MetalLB for OnPrem clusters), you can use the LoadBalancer service type. This will provision an external IP address that routes traffic to your service.
+- Gateway (recommended):
+Use a [Kubernetes Gateway](https://gateway-api.sigs.k8s.io/). Install the extension with `gateway.enabled=true` (version `<TBD_VERSION>` or later) and it attaches its route to the `vi-gateway` Gateway in the extension namespace. The Gateway handles SSL termination and must connect to the Video Indexer service over HTTPS, verifying it with the CA in the extension's `vi-tls-secret`. See [Step 6 of the AKS setup guide](./AKS-CLUSTER-SETUP.md#step-6-configure-the-gateway) for an example with the AKS Istio service mesh add-on.
 - Ingress:
-Use an Ingress resource in conjunction with an Ingress controller. This method provides a single point of access to multiple services within the cluster, typically using a DNS name. The Ingress controller can handle SSL termination, load balancing, and path-based routing.
+Use an Ingress resource in conjunction with an Ingress controller. This is the extension's default, kept for backward compatibility: it creates an Ingress for an NGINX-compatible controller (class `nginx`). The NGINX Ingress controller is retired, so we recommend the Gateway instead.
 - Dedicated Pod IP (Relay Traffic):
 If relay traffic is enabled, a dedicated Pod IP can be used to route traffic. This method is less common and typically used in specialized network configurations.
 

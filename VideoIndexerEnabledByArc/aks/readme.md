@@ -52,7 +52,7 @@ In environments that support external load balancers (such as MetalLB for OnPrem
 - Gateway (recommended):
 Use a [Kubernetes Gateway](https://gateway-api.sigs.k8s.io/). Install the extension with `gateway.enabled=true` (version `<TBD_VERSION>` or later) and it attaches its route to the `vi-gateway` Gateway in the extension namespace. The Gateway handles SSL termination and must connect to the Video Indexer service over HTTPS, verifying it with the CA in the extension's `vi-tls-secret`. See [Step 6 of the AKS setup guide](./AKS-CLUSTER-SETUP.md#step-6-configure-the-gateway) for an example with the AKS Istio service mesh add-on.
 - Ingress:
-Use an Ingress resource in conjunction with an Ingress controller. This is the extension's default, kept for backward compatibility: it creates an Ingress for an NGINX-compatible controller (class `nginx`). The NGINX Ingress controller is retired, so we recommend the Gateway instead.
+Use an Ingress resource in conjunction with an Ingress controller. This is the extension's default, kept for backward compatibility: it creates an Ingress for an NGINX-compatible controller (class `nginx`). The NGINX Ingress controller is retired, so we recommend the Gateway instead. See [Migrate from NGINX Ingress](./AKS-CLUSTER-SETUP.md#migrate-from-nginx-ingress).
 - Dedicated Pod IP (Relay Traffic):
 If relay traffic is enabled, a dedicated Pod IP can be used to route traffic. This method is less common and typically used in specialized network configurations.
 

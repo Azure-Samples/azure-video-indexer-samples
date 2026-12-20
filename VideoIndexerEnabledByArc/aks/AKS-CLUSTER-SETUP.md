@@ -40,6 +40,7 @@ This guide provides step-by-step instructions for creating an Azure Kubernetes S
     - [Update Extension](#update-extension)
     - [Delete Extension](#delete-extension)
     - [Extension Configuration Reference](#extension-configuration-reference)
+  - [Migrate from NGINX Ingress](#migrate-from-nginx-ingress)
   - [DNS and SSL Configuration](#dns-and-ssl-configuration)
     - [DNS Options](#dns-options)
     - [SSL/TLS Options](#ssltls-options)
@@ -599,7 +600,7 @@ FQDN: mycompany-vi-arc456.eastus.cloudapp.azure.com
 
 Video Indexer is exposed through a [Kubernetes Gateway](https://learn.microsoft.com/azure/aks/istio-gateway-api) served by the AKS Istio service mesh add-on.
 
-> **Note**: The NGINX Ingress controller is retired. If your cluster uses the application routing add-on for Video Indexer, disable it and delete its `app-routing-system` namespace first; it can't run alongside the Istio add-on.
+> **Already using NGINX Ingress?** The NGINX Ingress controller is retired. Existing extensions keep working, because the extension still creates an NGINX Ingress by default. To move to the Gateway, see [Migrate from NGINX Ingress](#migrate-from-nginx-ingress). The previous NGINX setup steps are [here](https://github.com/Azure-Samples/azure-video-indexer-samples/blob/a8a498b07126be895cae581a321431422156eaad/VideoIndexerEnabledByArc/aks/AKS-CLUSTER-SETUP.md#step-6-configure-ingress-controller).
 
 ```bash
 az aks update -g $RG -n $AKS --enable-gateway-api
@@ -960,6 +961,44 @@ az k8s-extension delete \
 | `ViAi.gpu.tolerations.key` | GPU node taint key | No | nvidia.com/gpu |
 | `storage.storageClass` | Kubernetes storage class | No | azurefile-csi-premium |
 | `storage.accessMode` | Storage access mode | No | ReadWriteMany |
+
+---
+
+## Migrate from NGINX Ingress
+
+By default, the extension creates an Ingress for an NGINX ingress controller. To serve it through the Gateway instead, and then remove NGINX:
+
+1. **Create the Gateway** as in [Step 6](#step-6-configure-the-gateway).
+   - The Istio add-on can't run alongside the application routing add-on. If your NGINX controller comes from application routing, remove it first. The API is unavailable from here until step 2 is done.
+
+     ```bash
+     az aks approuting disable -g $RG -n $AKS
+     kubectl delete namespace app-routing-system --context ${KUBECTL_CONTEXT}
+     ```
+
+   - To keep the same public IP, point the Gateway's `azure-pip-name` annotation at the IP NGINX used. Otherwise the Gateway gets a new IP: update your DNS record, and `videoIndexer.endpointUri` if it's an IP address.
+
+2. **Switch the extension to the Gateway.** The extension deletes its Ingress and creates an `HTTPRoute` that attaches to `vi-gateway`. Your other settings are kept.
+
+   ```bash
+   az k8s-extension update \
+       --name ${VI_EXTENSION_NAME} \
+       --cluster-name ${CONNECTED_CLUSTER} \
+       --resource-group ${RG} \
+       --cluster-type "connectedClusters" \
+       --config "gateway.enabled=true" \
+       --yes
+   ```
+
+3. **Verify.** The route is accepted, and the Video Indexer portal can reach the extension at its endpoint.
+
+   ```bash
+   kubectl get httproute -n video-indexer --context ${KUBECTL_CONTEXT}
+   ```
+
+4. **Remove NGINX.** If you installed your own NGINX controller (for example, the community ingress-nginx) and nothing else uses it, uninstall it.
+
+To roll back, run the same update with `gateway.enabled=false`. The extension recreates its Ingress, which needs an NGINX controller to serve it.
 
 ---
 

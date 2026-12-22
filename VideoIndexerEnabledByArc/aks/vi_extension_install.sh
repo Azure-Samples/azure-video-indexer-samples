@@ -155,6 +155,8 @@ if [[ $install_aks_cluster == "true" ]]; then
       --enable-workload-identity \
       --kubernetes-version ${aksVersion} \
       --enable-oidc-issuer \
+      --enable-gateway-api \
+      --enable-azure-service-mesh \
       --nodepool-name system \
       --os-sku AzureLinux \
       --node-count 2 \
@@ -245,11 +247,58 @@ if [[ $install_aks_cluster == "true" ]]; then
   kubectl get nodes
   echo -e "\tconnect aks cluster - ***done***"
   #=============================================#
-  #============== Add ingress controller =======#
+  #============== Add Gateway ==================#
   #=============================================#
-  echo -e "\tAdding ingress controller -- ***start***"
-  kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.0/deploy/static/provider/cloud/deploy.yaml
-  echo -e "\tAdding ingress controller -- ***done***"
+  # VI is exposed through a Kubernetes Gateway served by the AKS Istio service mesh add-on.
+  # This sample uses a self-signed certificate; use your own certificate for production.
+  echo -e "\tAdding Gateway -- ***start***"
+  fqdn="${resourcesPrefix}.${region}.cloudapp.azure.com"
+  kubectl create namespace ${namespace} --dry-run=client -o yaml | kubectl apply -f -
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=${fqdn}" -addext "subjectAltName=DNS:${fqdn}" \
+    -keyout gateway.key -out gateway.crt
+  kubectl create secret tls vi-gateway-certificate -n ${namespace} --cert gateway.crt --key gateway.key --dry-run=client -o yaml | kubectl apply -f -
+  rm -f gateway.key gateway.crt
+  # VI's route attaches to this Gateway when the extension is installed with gateway.enabled=true.
+  # The DestinationRule makes the Gateway verify VI's certificate with the CA in vi-tls-secret.
+  cat <<EOF | kubectl apply -f -
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: vi-gateway
+  namespace: ${namespace}
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    annotations:
+      service.beta.kubernetes.io/port_443_health-probe_protocol: tcp
+      service.beta.kubernetes.io/port_15021_no_lb_rule: "true"
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        certificateRefs:
+          - name: vi-gateway-certificate
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: vi-gateway-backend
+  namespace: ${namespace}
+spec:
+  host: "*.${namespace}.svc.cluster.local"
+  exportTo: ["."]
+  trafficPolicy:
+    tls:
+      mode: SIMPLE
+      credentialName: vi-tls-secret
+      subjectAltNames: ["*.${namespace}.svc.cluster.local"]
+EOF
+  kubectl wait --for=condition=Programmed gateway/vi-gateway -n ${namespace} --timeout=10m
+  echo -e "\tAdding Gateway -- ***done***"
   #=============================================#
   #========= Patch Public IP DNS Label =========
   #=============================================#    
@@ -309,6 +358,7 @@ if [[ $install_extension == "true" ]]; then
                           --auto-upgrade-minor-version true \
                           --config "videoIndexer.accountId=${accountId}" \
                           --config "videoIndexer.endpointUri=https://${ENDPOINT_URI}" \
+                          --config "gateway.enabled=true" \
                           --config "scaling.ai.maxReplicaCount=${maxAiReplicaCount}"
     echo -e "\tUpdating VI Extension - ***done***"
   else  
@@ -323,6 +373,7 @@ if [[ $install_extension == "true" ]]; then
                                 --auto-upgrade-minor-version true \
                                 --config "videoIndexer.accountId=${accountId}" \
                                 --config "videoIndexer.endpointUri=https://${ENDPOINT_URI}" \
+                                --config "gateway.enabled=true" \
                                 --config "storage.storageClass=azurefile-csi" \
                                 --config "storage.accessMode=ReadWriteMany" \
                                 --config "ViAi.gpu.enabled=true" \
@@ -340,6 +391,7 @@ if [[ $install_extension == "true" ]]; then
                                 --auto-upgrade-minor-version true \
                                 --config "videoIndexer.accountId=${accountId}" \
                                 --config "videoIndexer.endpointUri=https://${ENDPOINT_URI}" \
+                                --config "gateway.enabled=true" \
                                 --config "storage.storageClass=azurefile-csi" \
                                 --config "storage.accessMode=ReadWriteMany" \
                                 --config "scaling.ai.maxReplicaCount=${maxAiReplicaCount}"

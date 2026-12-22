@@ -952,7 +952,7 @@ az k8s-extension delete \
 | `videoIndexer.accountId` | Video Indexer account GUID | Yes | - |
 | `videoIndexer.accountResourceId` | Full ARM resource ID | Yes | - |
 | `videoIndexer.endpointUri` | Public endpoint URI | Yes | - |
-| `gateway.enabled` | Serve the API through the `vi-gateway` Gateway instead of an NGINX Ingress. Requires version `<TBD_VERSION>` or later | No | false |
+| `gateway.enabled` | Serve the API through the `vi-gateway` Gateway instead of an NGINX Ingress. Requires version 1.14.7 or later | No | false |
 | `gateway.name` | Name of the Gateway in the extension namespace | No | vi-gateway |
 | `videoIndexer.mediaUploadsEnabled` | Enable media uploads | No | true |
 | `videoIndexer.liveVideoStreamEnabled` | Enable live video | No | false |

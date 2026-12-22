@@ -94,7 +94,7 @@ extensionName="video-indexer"
 namespace="video-indexer"
 
 # REQUIRED: Extension version - Get the latest version number
-# Gateway mode (gateway.enabled=true) requires version <TBD_VERSION> or later.
+# Gateway mode (gateway.enabled=true) requires version 1.14.7 or later.
 viExtensionVersion="<YOUR_EXTENSION_VERSION>"  # e.g., "1.2.53"
 
 # Release train configuration
